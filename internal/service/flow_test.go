@@ -881,6 +881,82 @@ func TestConcurrentActivityCompletionMarksNoShowOnce(t *testing.T) {
 	}
 }
 
+// checkInLookupFailureStore 让 GetCheckInByActivityVolunteer 对指定志愿者的签到查询返回存储故障，
+// 用于验证活动完成阶段的签到错误语义：签到查询的存储故障必须原样上抛，不能被当作未签到，
+// 更不能据此修改报名状态、缺席次数、积分或账本。
+type checkInLookupFailureStore struct {
+	store.Store
+	failingVolunteerID string
+	lookupErr          error
+}
+
+func (s *checkInLookupFailureStore) GetCheckInByActivityVolunteer(ctx context.Context, activityID, volunteerID string) (model.CheckIn, error) {
+	if volunteerID == s.failingVolunteerID {
+		return model.CheckIn{}, s.lookupErr
+	}
+	return s.Store.GetCheckInByActivityVolunteer(ctx, activityID, volunteerID)
+}
+
+func TestActivityCompletionCheckInLookupFailureDoesNotMarkNoShow(t *testing.T) {
+	open := time.Date(2026, 8, 21, 8, 0, 0, 0, time.UTC)
+	now := open.Add(5 * time.Hour)
+	base := store.NewMemoryStore(nil, nil)
+	hasher := auth.NewPasswordHasher()
+	ctx := context.Background()
+	org := mustUser(t, base, hasher, "lookup-org", "org123x", model.RoleOrganizer)
+	vol := mustUser(t, base, hasher, "lookup-vol", "pass123", model.RoleVolunteer)
+	setup := NewServices(base, hasher, auth.NewSessionManager(time.Hour), fakeClock{t: open}, 3)
+	act, err := setup.Activity.Create(ctx, org, model.CreateActivityRequest{
+		Title: "签到查询故障活动", Content: "验证签到查询存储故障不会被当成未签到", Category: model.CatCommunity,
+		Location: "社区", ContactName: "org", Capacity: 2,
+		SignupOpenAt: open.Add(-time.Hour), SignupCloseAt: open.Add(time.Hour),
+		StartAt: open.Add(2 * time.Hour), EndAt: open.Add(4 * time.Hour), PlannedMinutes: 120, Publish: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setup.Signup.Signup(ctx, vol, act.ID, model.SignupRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	// 该志愿者实际已签到，但存储查询返回的不是 ErrNotFound 而是存储故障。
+	if _, err := base.CreateCheckIn(ctx, model.CheckIn{
+		ActivityID: act.ID, VolunteerID: vol.ID, CheckInAt: act.StartAt, CreatedAt: act.StartAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lookupErr := errors.New("forced completion check-in lookup failure")
+	failing := &checkInLookupFailureStore{Store: base, failingVolunteerID: vol.ID, lookupErr: lookupErr}
+	svc := NewServices(failing, hasher, auth.NewSessionManager(time.Hour), fakeClock{t: now}, 3)
+
+	_, completeErr := svc.Activity.Complete(ctx, org, act.ID)
+	if !errors.Is(completeErr, lookupErr) {
+		t.Fatalf("complete error=%v; want forced completion check-in lookup failure", completeErr)
+	}
+	// 活动状态先由 ReserveActivityCompletion 在写锁内迁移为已完成，此后 markNoShows 在
+	// 签到查询失败时直接返回，不会修改任何报名、积分、缺席次数或账本。
+	sg, err := base.GetSignupByActivityVolunteer(ctx, act.ID, vol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sg.Status != model.SignupApproved {
+		t.Fatalf("signup status=%s; want approved (lookup failure must not mark no_show)", sg.Status)
+	}
+	u, err := base.GetUserByID(ctx, vol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.NoShowCount != 0 {
+		t.Fatalf("no_show_count=%d; want 0 (lookup failure must not increment no_show)", u.NoShowCount)
+	}
+	ledgers, err := base.ListPointLedgers(ctx, vol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ledgers) != 0 {
+		t.Fatalf("point_ledgers=%d; want 0 (lookup failure must not post penalty ledger)", len(ledgers))
+	}
+}
+
 func TestConcurrentCertificateIssueCreatesSingleTier(t *testing.T) {
 	now := time.Date(2026, 8, 21, 8, 0, 0, 0, time.UTC)
 	base := store.NewMemoryStore(nil, nil)

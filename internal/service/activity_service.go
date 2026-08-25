@@ -264,6 +264,13 @@ func (s *ActivityService) markNoShows(ctx context.Context, act model.Activity, n
 	if err != nil {
 		return err
 	}
+	// 先一次性完成全部签到查询，再进入写阶段。签到查询只有在「记录不存在」(ErrNotFound) 时
+	// 才代表未签到；任何其他错误（存储故障、读取异常等）都是真实的查询失败，必须原样上抛，
+	// 绝不能当作未签到处理。此前采用「err != nil 即视为未签到」的判定，会把签到查询的存储故障
+	// 误判成缺席：组织者结束活动时若某位已录取志愿者的签到记录查询失败，接口仍返回完成成功，
+	// 并把该志愿者标成 no_show、累加缺席次数、生成扣分流水。两阶段划分确保任一志愿者签到查询
+	// 失败时，此前不修改任何报名状态、积分、缺席次数或账本，并将原始错误上抛给 Complete 调用方。
+	noShows := make([]model.Signup, 0)
 	for _, sg := range signups {
 		if sg.Status != model.SignupApproved {
 			continue
@@ -272,6 +279,12 @@ func (s *ActivityService) markNoShows(ctx context.Context, act model.Activity, n
 		if err == nil {
 			continue
 		}
+		if !model.IsNotFound(err) {
+			return err
+		}
+		noShows = append(noShows, sg)
+	}
+	for _, sg := range noShows {
 		sg.Status = model.SignupNoShow
 		sg.UpdatedAt = now
 		if _, err := s.store.UpdateSignup(ctx, sg); err != nil {
